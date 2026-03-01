@@ -1,52 +1,70 @@
+import os
+import sys
 import torch
-import scipy.io.wavfile
 import torchaudio
 from audiocraft.models import MusicGen
-from pathlib import Path
-import sys
-from datetime import datetime
-import re
+from audiocraft.data.audio import audio_write
 
-def sanitize(text):
-    return re.sub(r'(?u)[^-\w.]', '_', text)[:50]
+def continue_audio(reference_filename, prompt, model_name='facebook/musicgen-small'):
+    # Search in root and exports/
+    possible_paths = [
+        reference_filename,
+        os.path.join("exports", reference_filename)
+    ]
+    
+    ref_path = None
+    for path in possible_paths:
+        if os.path.exists(path):
+            ref_path = path
+            break
+            
+    if not ref_path:
+        print(f"ERROR: Reference file {reference_filename} not found.")
+        sys.exit(1)
 
-def run_continuation(input_file: str, prompt: str):
-    try:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        
-        # Setup Arrangement Folder
-        output_dir = Path.cwd() / "exports" / "arrangements"
-        output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"--- Loading Reference: {ref_path} ---")
+    prompt_waveform, prompt_sr = torchaudio.load(ref_path)
+    
+    # Audiocraft MusicGen has a 30s window. 
+    # If the file is long, we take the last 5 seconds to prompt the next part.
+    max_prompt_duration = 5 
+    num_samples = prompt_waveform.shape[-1]
+    max_samples = max_prompt_duration * prompt_sr
+    
+    if num_samples > max_samples:
+        print(f"--- Trimming prompt to last {max_prompt_duration}s for continuity ---")
+        prompt_waveform = prompt_waveform[..., -max_samples:]
 
-        input_path = Path(input_file)
-        if not input_path.exists():
-            print(f"ERROR: Reference file {input_file} not found.")
-            return
+    print(f"--- Initializing Model on CUDA ---")
+    model = MusicGen.get_pretrained(model_name)
+    model.set_generation_params(duration=15) # Generate 15 additional seconds
 
-        print(f"--- Loading Reference: {input_path.name} ---")
-        melody, sr = torchaudio.load(input_path)
-        
-        # Take the last 10 seconds to inform the transition
-        melody_segment = melody[..., -int(sr * 10):]
+    print(f"--- Generating Continuation: {prompt} ---")
+    output = model.generate_continuation(
+        prompt_waveform, 
+        prompt_sample_rate=prompt_sr, 
+        descriptions=[prompt], 
+        progress=True
+    )
 
-        model = MusicGen.get_pretrained('facebook/musicgen-medium', device=device)
-        model.set_generation_params(duration=30)
+    # Filename cleanup
+    timestamp = reference_filename.split('_')[1] if '_' in reference_filename else "cont"
+    clean_prompt = prompt.replace(" ", "_")[:30]
+    out_filename = f"cont_{timestamp}_{clean_prompt}"
+    out_path = os.path.join("exports", out_filename)
 
-        print(f"Generating continuation: {prompt}")
-        wav = model.generate_continuation(melody_segment, sr, [prompt], progress=True)
-        
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"cont_{timestamp}_{sanitize(prompt)}.wav"
-        output_path = output_dir / filename
-        
-        scipy.io.wavfile.write(output_path, model.sample_rate, wav[0].cpu().numpy()[0])
-        print(f"DONE: Saved to {output_path}")
-
-    except Exception as e:
-        print(f"ERROR: {str(e)}")
+    audio_write(
+        out_path, 
+        output[0].cpu(), 
+        model.sample_rate, 
+        strategy="loudness", 
+        loudness_compressor=True
+    )
+    print(f"DONE: {out_path}.wav")
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: uv run python continue.py <input_file> \"prompt\"")
+        print("Usage: uv run python continue.py <reference_wav> <prompt>")
         sys.exit(1)
-    run_continuation(sys.argv[1], sys.argv[2])
+    
+    continue_audio(sys.argv[1], sys.argv[2])
